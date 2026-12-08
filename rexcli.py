@@ -80,15 +80,47 @@ class Target:
         return cls(env, str(data["rex"]), data.get("path")) if env.get("REX_SESSION") else None
 
 
+_SESSION_CACHE_TTL_S = 60.0
+_SESSION_BY_BLOCK: dict[tuple[str, str, str], tuple[str, float]] = {}
+_SESSION_CACHE_LOCK = threading.Lock()
+
+
+def _resolve_session_id(env: Mapping[str, str], rex: str, path: Optional[str]) -> Optional[str]:
+    """Resolve the owning Rex session ID from REX_BLOCK via ``rex whoami --json`` (Rex 1.0+)."""
+    block = env.get("REX_BLOCK", "")
+    if not block:
+        return None
+    key = (rex, env.get("REX_SERVER", ""), block)
+    now = time.monotonic()
+    with _SESSION_CACHE_LOCK:
+        cached = _SESSION_BY_BLOCK.get(key)
+        if cached is not None and now - cached[1] < _SESSION_CACHE_TTL_S:
+            return cached[0]
+    data = run_json(Target(dict(env), rex, path), "whoami", "--json")
+    session_id = str((data or {}).get("session_id") or "").strip()
+    if not session_id:
+        return None
+    with _SESSION_CACHE_LOCK:
+        _SESSION_BY_BLOCK[key] = (session_id, time.monotonic())
+    return session_id
+
+
 def current_target() -> Optional[Target]:
     """The Rex pane of the session executing here, or None outside Rex."""
     env = rex_env()
-    if not env.get("REX_SESSION"):
+    if not env.get("REX_SESSION") and not env.get("REX_BLOCK"):
         return None
     bound = _bound_env()
     path = (bound or {}).get("PATH") or None
     rex = _rex_bin(env, path)
-    return Target(env, rex, path) if rex else None
+    if not rex:
+        return None
+    if not env.get("REX_SESSION"):
+        session_id = _resolve_session_id(env, rex, path)
+        if not session_id:
+            return None
+        env = {**env, "REX_SESSION": session_id}
+    return Target(env, rex, path)
 
 
 def child_env(target: Target) -> dict[str, str]:

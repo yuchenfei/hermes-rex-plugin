@@ -61,6 +61,12 @@ FAKE_REX = textwrap.dedent(r'''
              "layers": [{"blocks": [{"block_id": b} for b in w["blocks"]]}]} for w in st["windows"]]}))
     elif args[:1] == ["ls"]:
         print(json.dumps({"sessions": [{"session_id": "session:s", "label": st["session_label"]}]}))
+    elif args[:1] == ["whoami"]:
+        sid = os.environ.get("FAKE_REX_WHOAMI_SESSION", "")
+        if sid and os.environ.get("REX_BLOCK"):
+            print(json.dumps({"session_id": sid, "block_id": os.environ["REX_BLOCK"]}))
+        else:
+            print(json.dumps({}))
     elif cmd == ["session", "rename"]:
         st["session_label"] = args[-1]
         save()
@@ -981,3 +987,22 @@ def test_process_env_reads_only_known_names():
     assert env.get("HOME") == os.environ["HOME"]
     for key in [k for k in sys.modules if k == pkg or k.startswith(pkg + ".")]:
         del sys.modules[key]
+
+
+def test_current_target_resolves_session_from_rex_block_via_whoami(plugin, fake_rex, monkeypatch):
+    monkeypatch.delenv("REX_SESSION")
+    monkeypatch.setenv("FAKE_REX_WHOAMI_SESSION", "session:s")
+    t1 = plugin.rexcli.current_target()
+    t2 = plugin.rexcli.current_target()
+    assert t1 is not None and t1.session == "session:s" and t1.block == "block:a"
+    assert t2 is not None and t2.session == "session:s"
+    whoami_calls = [c for c in fake_rex.calls() if c["args"][:1] == ["whoami"]]
+    assert len(whoami_calls) == 1
+    assert plugin._prompt_section({"platform": "local"}).startswith("REX CONTEXT")
+
+
+def test_doctor_accepts_rex_block_without_rex_session(plugin, monkeypatch):
+    doctor, _ = _doctor_mod(plugin, monkeypatch, list(plugin.REX_VARS))
+    env = {"PATH": os.environ["PATH"], "REX_BLOCK": "block:a"}
+    rows = doctor.checks(env=env, whoami=lambda rex: {"rex_version": "1.0.1", "block_id": "block:a"})
+    assert all(ok for ok, *_ in rows)

@@ -61,8 +61,8 @@ def checks(fix: bool = False, *, env: dict[str, str] | None = None,
     """``(ok, what, how to fix)`` rows. Pure apart from the rex call and an opt-in config write."""
     env = dict(os.environ) if env is None else env
     rows: list[tuple[bool, str, str]] = []
-    in_rex = bool(env.get("REX_SESSION") and env.get("REX_BLOCK"))
-    rows.append((in_rex, "running inside a Rex pane (REX_SESSION, REX_BLOCK set)",
+    in_rex = bool(env.get("REX_BLOCK"))
+    rows.append((in_rex, "running inside a Rex pane (REX_BLOCK set)",
                  "run `hermes rex doctor` from a Rex terminal"))
     rex = shutil.which("rex", path=env.get("PATH"))
     if not rex and env.get("REX_BIN_DIR"):
