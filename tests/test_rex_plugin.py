@@ -280,6 +280,21 @@ def test_session_label_untouched_when_naming_off(plugin, fake_rex, monkeypatch):
     assert not [c for c in fake_rex.calls() if c["args"][:1] == ["ls"]]
 
 
+def test_session_naming_window_only_names_window_and_leaves_session_untouched(plugin, fake_rex):
+    plugin.ctx_for_test.settings["session_naming"] = "window_only"
+    text = plugin._prompt_section({"platform": "cli"})
+    assert text.startswith("REX CONTEXT") and _no_session_naming(text)
+    assert "rex window rename <label>" in text and "Don't rename the Rex session." in text
+    assert not [c for c in fake_rex.calls() if c["args"][:2] == ["window", "list"]]
+    plugin._pre_llm_call(session_id="s1", platform="cli")
+    drain(plugin)
+    fake_rex.edit(lambda st: st.update(session_label="user-chosen"))
+    plugin._on_session_finalize(session_id="s1", platform="cli")
+    drain(plugin)
+    assert fake_rex.state()["session_label"] == "user-chosen"
+    assert not [c for c in fake_rex.calls() if c["args"][:1] == ["ls"]]
+
+
 # --- status titles ----------------------------------------------------------------------------
 
 def test_turn_lifecycle_sets_status_marks(plugin, fake_rex):

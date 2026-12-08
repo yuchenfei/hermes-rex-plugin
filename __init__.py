@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 _SKILL_PATH = Path(__file__).parent / "skills" / "rex" / "SKILL.md"
 
 DEFAULTS: dict[str, Any] = {
-    "session_naming": True,      # Rex's "name the session after the task" (+ the window, same label)
+    "session_naming": "on",      # on | window_only | off (legacy bool true/false accepted)
     "program_status": True,      # OSC 7501 reports: Rex's tab spinner, blocked/done marks, Done alert
     "status_titles": True,       # ● ? ✓ ■ ✗ prefix on the session's window label
     "alerts": "unfocused",       # unfocused | always | off
@@ -133,14 +133,25 @@ def _shares_rex_session(target: Target) -> bool:
     return len(data.get("windows") or []) > 1
 
 
-def _hermes_notes(naming: bool, *, window_only: bool = False) -> list[str]:
+def _naming_mode() -> str:
+    """Return 'on', 'window_only', or 'off' (accepts legacy bool values)."""
+    val = str(setting("session_naming")).strip().lower()
+    if val in ("window_only", "window"):
+        return "window_only"
+    if val in ("1", "true", "yes", "on"):
+        return "on"
+    return "off"
+
+
+def _hermes_notes(naming: bool, *, window_only: bool = False, shared: bool = False) -> list[str]:
     notes = []
     if window_only:
+        reason = "Don't rename the Rex session: other windows share it." if shared else "Don't rename the Rex session."
         notes.append(
             "Name your window after the task as part of handling the first request that identifies "
             "the work: run `rex window rename <label>` without waiting for the user to ask. Use two to "
-            "four lowercase words joined by hyphens, such as `fix-login-redirect`. Don't rename the "
-            "Rex session: other windows share it. Without a window argument the command renames the "
+            f"four lowercase words joined by hyphens, such as `fix-login-redirect`. {reason} "
+            "Without a window argument the command renames the "
             "window holding REX_BLOCK, so other windows are left alone.")
     elif naming:
         notes.append(
@@ -170,21 +181,23 @@ def _prompt_section(info: Mapping[str, Any]) -> str:
     target = current_target()
     if target is None:
         return ""
-    naming = setting("session_naming")
+    mode = _naming_mode()
+    naming = mode != "off"
     # Several windows share one Rex session label: naming it after one chat's task would relabel
-    # everyone's session, so a chat that isn't alone names only its window.
-    window_only = naming and _shares_rex_session(target)
+    # everyone's session, so a chat that isn't alone (or when window_only is set) names only its window.
+    shared = mode == "on" and _shares_rex_session(target)
+    window_only = mode == "window_only" or shared
     text = _session_start_text(target, naming=naming and not window_only)
     if not text:
         return ""
-    return "\n\n".join([text, *_hermes_notes(naming, window_only=window_only)])
+    return "\n\n".join([text, *_hermes_notes(naming, window_only=window_only, shared=shared)])
 
 
 # --- target bookkeeping -------------------------------------------------------------------------
 
 def _remember(target: Target, session_id: str) -> None:
     _registry.remember(target, session_id=session_id, session_key=rexcli.current_session_key())
-    if setting("session_naming"):
+    if _naming_mode() == "on":
         _worker.submit(lambda: _titles.note_session_label(target))
     key = (target.session, target.block)
     now = time.time()
@@ -507,7 +520,7 @@ def _session_left(session_id: str, target: Target) -> None:
         _worker.submit(lambda: _titles.restore(target))
         _apply_pending_label(target)  # a /resume in this pane: label the resumed session's window
     # The Rex session label is shared: put it back only when the last Hermes chat in it ends.
-    if setting("session_naming") and not _registry.has_rex_session(target.session):
+    if _naming_mode() == "on" and not _registry.has_rex_session(target.session):
         _worker.submit(lambda: _titles.restore_session_label(target))
 
 
