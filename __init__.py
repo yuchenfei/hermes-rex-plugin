@@ -32,6 +32,7 @@ no rex binary, no Rex env, slow/broken rex => nothing happens, never an error.
 
 from __future__ import annotations
 
+from contextvars import Context, copy_context
 import json
 import logging
 import threading
@@ -43,7 +44,7 @@ from . import doctor, restore, rexcli
 from .panes import KanbanPanes, SubagentPanes, live_root
 from .rexcli import LOCAL_PLATFORMS, REX_VARS, Registry, Target, Worker, current_target
 from .status import BLOCKED_KIND, Reporter, one_line, record_id
-from .titles import Titles, alert, push_turn_end, slug
+from .titles import Titles, alert, generate_label, push_turn_end, slug
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ _PROGRAM_STATE = {"busy": "working", "waiting": "blocked", "done": "done", "stop
 
 _ctx: Any = None
 _worker = Worker()
+_namer = Worker()  # model latency must never delay Rex status updates
 _registry = Registry()
 _titles = Titles()
 _subagents = SubagentPanes()
@@ -110,10 +112,10 @@ def setting(key: str) -> Any:
 
 # --- system prompt ------------------------------------------------------------------------------
 
-def _session_start_text(target: Target, *, naming: bool) -> str:
+def _session_start_text(target: Target) -> str:
     """Rex's own SessionStart context, or '' on any failure.
 
-    Always fetched with naming on, and Rex's naming paragraph is dropped here when it isn't wanted.
+    Fetch with naming on for compatibility, then remove naming instructions.
     Rex appends "the Rex setup for this agent is out of date, run rex skill setup" whenever the flag
     differs from the choice ``rex skill setup`` recorded for that agent; that is about another
     agent's install and can't set up Hermes, so it is always dropped.
@@ -122,15 +124,7 @@ def _session_start_text(target: Target, *, naming: bool) -> str:
                          "--feature-session-naming=true")
     text = out.strip() if rc == 0 else ""
     paragraphs = [p for p in text.split("\n\n") if p and "rex skill setup" not in p]
-    if not naming:
-        paragraphs = [p for p in paragraphs if "rex session rename" not in p]
-    return "\n\n".join(paragraphs)
-
-
-def _shares_rex_session(target: Target) -> bool:
-    """True when the Rex session has windows besides this one, so its label isn't ours to set."""
-    data = rexcli.run_json(target, "window", "list", "-s", target.session, "--json") or {}
-    return len(data.get("windows") or []) > 1
+    return "\n\n".join(p for p in paragraphs if "rex session rename" not in p)
 
 
 def _naming_mode() -> str:
@@ -143,21 +137,8 @@ def _naming_mode() -> str:
     return "off"
 
 
-def _hermes_notes(naming: bool, *, window_only: bool = False, shared: bool = False) -> list[str]:
+def _hermes_notes() -> list[str]:
     notes = []
-    if window_only:
-        reason = "Don't rename the Rex session: other windows share it." if shared else "Don't rename the Rex session."
-        notes.append(
-            "Name your window after the task as part of handling the first request that identifies "
-            "the work: run `rex window rename <label>` without waiting for the user to ask. Use two to "
-            f"four lowercase words joined by hyphens, such as `fix-login-redirect`. {reason} "
-            "Without a window argument the command renames the "
-            "window holding REX_BLOCK, so other windows are left alone.")
-    elif naming:
-        notes.append(
-            "When you rename the session, also rename your own window with "
-            "`rex window rename <label>`, using the same label. Without a window argument it "
-            "renames the window holding REX_BLOCK, so other windows are left alone.")
     if setting("status_titles"):
         notes.append(
             "Your window label may start with a status mark (● ? ✓ ■ ✗). Hermes manages it, so "
@@ -181,16 +162,8 @@ def _prompt_section(info: Mapping[str, Any]) -> str:
     target = current_target()
     if target is None:
         return ""
-    mode = _naming_mode()
-    naming = mode != "off"
-    # Several windows share one Rex session label: naming it after one chat's task would relabel
-    # everyone's session, so a chat that isn't alone (or when window_only is set) names only its window.
-    shared = mode == "on" and _shares_rex_session(target)
-    window_only = mode == "window_only" or shared
-    text = _session_start_text(target, naming=naming and not window_only)
-    if not text:
-        return ""
-    return "\n\n".join([text, *_hermes_notes(naming, window_only=window_only, shared=shared)])
+    text = _session_start_text(target)
+    return "\n\n".join([text, *_hermes_notes()]) if text else ""
 
 
 # --- target bookkeeping -------------------------------------------------------------------------
@@ -313,7 +286,34 @@ def _on_session_start(session_id: str = "", platform: str = "", **_: Any) -> Non
             _apply_pending_label(target)  # /resume with no finalize of a previous session
 
 
-def _pre_llm_call(session_id: str = "", platform: str = "", parent_session_id: str = "", **_: Any) -> None:
+# Only the Rex worker touches these tickets. A new chat or manual title invalidates late results.
+_naming: dict[str, tuple[str, object]] = {}
+
+
+def _name_task(target: Target, session_id: str, message: str, mode: str, context: Context) -> None:
+    previous = _naming.get(target.block)
+    if previous and previous[0] == session_id:
+        return
+    ticket = (session_id, object())
+    _naming[target.block] = ticket
+    before = _titles.window_base(target)
+    if not before:
+        return
+
+    def generate() -> None:
+        label = generate_label(message)
+        if label:
+            _worker.submit(lambda: apply(label))
+
+    def apply(label: str) -> None:
+        if _naming.get(target.block) is ticket:
+            _titles.name_task(target, label, mode == "on", before)
+
+    _namer.submit(lambda: context.run(generate))
+
+
+def _pre_llm_call(session_id: str = "", platform: str = "", parent_session_id: str = "",
+                  is_first_turn: bool = False, user_message: str = "", **_: Any) -> None:
     if parent_session_id:  # a subagent's turn runs in its parent's client env; not our pane
         _registry.child_sessions.add(session_id)
         _child_parent.setdefault(session_id, parent_session_id)
@@ -327,6 +327,10 @@ def _pre_llm_call(session_id: str = "", platform: str = "", parent_session_id: s
         _remember(target, session_id)
         _save_for_restore(target, session_id)
         _status(target, "busy", msg="thinking")
+        mode = _naming_mode()
+        if is_first_turn and session_id and mode != "off" and isinstance(user_message, str) and user_message.strip():
+            context = copy_context()  # keep the calling Hermes profile
+            _worker.submit(lambda: _name_task(target, session_id, user_message, mode, context))
     return None  # a pre_llm_call return value is injected into the turn; we add nothing
 
 
@@ -462,11 +466,14 @@ def _pre_command(command: str = "", args_raw: str = "", session_key: str = "", p
     if command == "title":
         target = _target_for(session_id=session_key, session_key=session_key, platform=platform)
         if target is not None:
+            _worker.submit(lambda: _naming.pop(target.block, None))
             _worker.submit(lambda: _titles.set_base(target, slug(ref, max_words=6)))
         return
     if str(platform or "") not in LOCAL_PLATFORMS:
         return
     sid, title = _resolve_session(ref)  # a DB read: done before the lock, never inside it
+    if not sid:
+        return
     label = slug(title, max_words=6)
     # /resume ends the current session, and that session's finalize restores the window's original
     # label. Whether finalize already ran depends on the client (Ink and classic CLI run /resume
@@ -478,9 +485,9 @@ def _pre_command(command: str = "", args_raw: str = "", session_key: str = "", p
             target = _registry.recently_ended(session_key)
         if target is None:
             return
-        if sid:
-            # Its finalize must find this pane even if the user quits before its first turn.
-            _registry.remember(target, session_id=sid)
+        _worker.submit(lambda: _naming.pop(target.block, None))
+        # Its finalize must find this pane even if the user quits before its first turn.
+        _registry.remember(target, session_id=sid)
         if label and already_ended:
             _worker.submit(lambda: _titles.set_base(target, label))  # after finalize's restore
         elif label:
@@ -517,6 +524,7 @@ def _session_left(session_id: str, target: Target) -> None:
     _report(target, "clear", rid="sub")  # any subagent records still shown in this pane
     with _pending_lock:  # one decision with a concurrent /resume (see _pre_command)
         _registry.forget(session_id)
+        _worker.submit(lambda: _naming.pop(target.block, None))
         _worker.submit(lambda: _titles.restore(target))
         _apply_pending_label(target)  # a /resume in this pane: label the resumed session's window
     # The Rex session label is shared: put it back only when the last Hermes chat in it ends.

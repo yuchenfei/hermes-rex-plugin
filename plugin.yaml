@@ -29,7 +29,7 @@ provides_hooks:
   - subagent_stop
   - on_kanban_worker_spawned
 config_schema:
-  session_naming: {type: str, default: "on", choices: ["on", window_only, "off"], label: "Session naming", description: "Let the model name the Rex session and window (on), only its own window (window_only), or neither (off)"}
+  session_naming: {type: str, default: "on", choices: ["on", window_only, "off"], label: "Session naming", description: "Use the Hermes title model for the window and single-window session (on), just the window (window_only), or neither (off)"}
   program_status: {type: bool, default: true, label: "Program status", description: "Report working, blocked, done and error to Rex (OSC 7501): tab spinner, session picker marks, Rex's Done notification"}
   status_titles: {type: bool, default: true, label: "Status titles", description: "Prefix the window label with a status mark"}
   alerts: {type: str, default: unfocused, choices: [unfocused, always, "off"], label: "Alerts", description: "macOS notification when Hermes waits for you"}

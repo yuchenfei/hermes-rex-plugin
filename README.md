@@ -9,11 +9,14 @@ same job the Hermes way, then adds what only a plugin inside Hermes can do.
 For Hermes sessions started (CLI or TUI) inside a Rex pane:
 
 - **Session context.** Each new session's system prompt gets Rex's own
-  SessionStart text (`rex __internal session-start`): your `REX_SESSION` /
-  `REX_BLOCK`, and the instruction to name the Rex session, and the window,
-  after the task. If the Rex session already has other windows, Hermes is told
-  to name only its own window, because the session label is shared. It is
-  rendered once per session and frozen, so prompt caching is unaffected.
+  SessionStart text (`rex __internal session-start`) with your `REX_SESSION` /
+  `REX_BLOCK`. It is rendered once per session and frozen for prompt caching.
+- **Automatic naming.** On the first turn the plugin sends a bounded excerpt of
+  the opening request to `auxiliary.title_generation` in the background. This
+  adds one model request for a separate English tab label such as `fix-login-redirect`.
+  The Hermes chat title keeps its own language and format. Disabling `enabled`
+  or `model_upgrade_enabled` under `auxiliary.title_generation` skips the request.
+  A failed request or invalid label leaves the existing name in place.
 - **Skill.** `rex:rex`, a stub that defers to `rex __internal skill`, so the
   guide always matches your installed Rex.
 - **Program status.** Hermes reports its state to Rex with the
@@ -27,8 +30,8 @@ For Hermes sessions started (CLI or TUI) inside a Rex pane:
   "waiting for N subagents" instead of done.
 - **Status in the window title.** `● fix-login` while Hermes works,
   `? fix-login` while it waits for you, then `✓` done, `■` stopped or
-  `✗` failed. Only the mark belongs to the plugin; the label stays whatever
-  you or the model set. A turn that leaves background subagents running stays
+  `✗` failed. Status updates preserve the current label.
+  A turn that leaves background subagents running stays
   `●` until the last of them stops.
 - **Alerts.** A macOS notification when Hermes waits for a command approval,
   a clarify answer or a sudo password and its pane isn't in view (Rex isn't in
@@ -88,7 +91,7 @@ All optional, under `plugins.entries.rex.settings` in `config.yaml`:
 
 | Setting | Default | |
 |---|---|---|
-| `session_naming` | `true` | Rex's "name the session after the task", plus the same label on the window |
+| `session_naming` | `"on"` | `"on"` names the window and its single-window Rex session. `window_only` names just the window. `"off"` disables automatic naming. Legacy booleans still work. |
 | `program_status` | `true` | OSC 7501 status reports to the pane |
 | `status_titles` | `true` | ● ? ✓ ■ ✗ mark on the window label |
 | `alerts` | `unfocused` | `unfocused`, `always` or `off` |
@@ -160,9 +163,8 @@ Hermes's config writer. Requires Hermes 0.22.3 or newer (`terminal.client_env_pa
   don't touch it: install, update and remove the plugin with
   `hermes plugins`. Rex's session-naming choice from `rex skill setup` doesn't
   apply either; Hermes uses the `session_naming` setting above.
-- The `rex:rex` skill reads Rex's guide with naming off, so it never
-  contradicts the session context (which can tell Hermes to name only its
-  window, or nothing).
+- The `rex:rex` skill reads Rex's guide with naming off. The plugin handles
+  automatic naming independently of the main model.
 - Rex prints "the Rex setup for this agent is out of date" when its naming
   flag differs from the choice `rex skill setup` recorded for other agents.
   That notice can't apply to Hermes, so the plugin drops it.

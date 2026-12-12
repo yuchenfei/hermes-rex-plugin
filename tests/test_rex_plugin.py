@@ -15,6 +15,7 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -52,6 +53,8 @@ FAKE_REX = textwrap.dedent(r'''
         w = window_of(os.environ["REX_BLOCK"])
         print(json.dumps({"window_id": w["id"], "label": w["label"], "focused_block_id": w["blocks"][0]}))
     elif cmd == ["window", "rename"]:
+        if os.environ.get("FAKE_REX_REJECT_WINDOW_RENAME"):
+            sys.exit(1)
         wid, label = args[-2], args[-1]
         next(w for w in st["windows"] if w["id"] == wid)["label"] = label
         save()
@@ -60,6 +63,9 @@ FAKE_REX = textwrap.dedent(r'''
             {"window_id": w["id"], "label": w["label"], "focused_block_id": w["blocks"][0],
              "layers": [{"blocks": [{"block_id": b} for b in w["blocks"]]}]} for w in st["windows"]]}))
     elif args[:1] == ["ls"]:
+        if os.environ.get("FAKE_REX_OPEN_WINDOW_ON_LS"):
+            st["windows"].append({"id": "window:b", "label": "other", "blocks": ["block:b"]})
+            save()
         print(json.dumps({"sessions": [{"session_id": "session:s", "label": st["session_label"]}]}))
     elif args[:1] == ["whoami"]:
         sid = os.environ.get("FAKE_REX_WHOAMI_SESSION", "")
@@ -203,10 +209,10 @@ def drain(plugin):
 
 # --- prompt section ---------------------------------------------------------------------------
 
-def test_prompt_section_naming_on_includes_window_rename(plugin):
+def test_prompt_section_leaves_naming_to_plugin(plugin):
     text = plugin._prompt_section({"platform": "cli"})
-    assert text.startswith("REX CONTEXT") and "rex session rename" in text
-    assert "rex window rename <label>" in text
+    assert text.startswith("REX CONTEXT") and _no_session_naming(text)
+    assert "rex window rename" not in text
     assert 'skill_view(name="rex:rex")' in text
     assert "rex run -b \"$REX_BLOCK\"" in text
 
@@ -234,7 +240,7 @@ def test_prompt_section_drops_stale_setup_notice_from_other_agents_setup(plugin,
         plugin.ctx_for_test.settings["session_naming"] = naming
         text = plugin._prompt_section({"platform": "cli"})
         assert text.startswith("REX CONTEXT") and "out of date" not in text and "rex skill setup" not in text
-        assert ("rex session rename" in text) is naming
+        assert _no_session_naming(text)
 
 
 def test_prompt_section_skips_messaging_platforms_and_non_rex(plugin, monkeypatch):
@@ -243,11 +249,136 @@ def test_prompt_section_skips_messaging_platforms_and_non_rex(plugin, monkeypatc
     assert plugin._prompt_section({"platform": "cli"}) == ""
 
 
-def test_prompt_section_shared_rex_session_names_window_only(plugin, fake_rex):
-    fake_rex.edit(lambda st: st["windows"].append({"id": "window:b", "label": "other", "blocks": ["block:b"]}))
-    text = plugin._prompt_section({"platform": "cli"})
-    assert text.startswith("REX CONTEXT") and _no_session_naming(text)
-    assert "rex window rename <label>" in text and "Don't rename the Rex session" in text
+@pytest.fixture
+def title_calls(monkeypatch):
+    calls = []
+
+    def call_llm(**kwargs):
+        calls.append(kwargs)
+        message = SimpleNamespace(content="fix-login-redirect")
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", SimpleNamespace(call_llm=call_llm))
+    monkeypatch.setitem(sys.modules, "agent.title_generator", SimpleNamespace(
+        is_titleable_user_message=bool, build_title_input=str.strip,
+        _auto_title_enabled=lambda: True, _model_title_upgrade_enabled=lambda: True))
+    return calls
+
+
+@pytest.mark.parametrize("mode,shared", [("on", False), ("on", True), ("window_only", False), (True, False)])
+def test_first_turn_names_rex(plugin, fake_rex, title_calls, mode, shared):
+    plugin.ctx_for_test.settings["session_naming"] = mode
+    if shared:
+        fake_rex.edit(lambda st: st["windows"].append({"id": "window:b", "label": "other", "blocks": ["block:b"]}))
+    plugin._pre_llm_call(session_id="s1", platform="cli", is_first_turn=True, user_message="修复登录跳转")
+    drain(plugin)
+    plugin._namer.drain()
+    drain(plugin)
+    request, = title_calls
+    assert request["task"] == "title_generation"
+    assert request["messages"][-1] == {"role": "user", "content": "修复登录跳转"}
+    assert fake_rex.label() == "● fix-login-redirect"
+    if shared:
+        assert fake_rex.label("window:b") == "other"
+    expected = "tidal-bay" if shared or mode == "window_only" else "fix-login-redirect"
+    assert fake_rex.state()["session_label"] == expected
+    plugin._on_session_finalize(session_id="s1", platform="cli")
+    drain(plugin)
+    assert fake_rex.label() == "fix-login"
+    assert fake_rex.state()["session_label"] == "tidal-bay"
+
+
+def test_failed_window_rename_keeps_session_label(plugin, fake_rex, title_calls, monkeypatch):
+    monkeypatch.setenv("FAKE_REX_REJECT_WINDOW_RENAME", "1")
+    plugin.ctx_for_test.settings["session_naming"] = "on"
+    plugin._pre_llm_call(session_id="s1", platform="cli", is_first_turn=True, user_message="修复登录")
+    drain(plugin)
+    plugin._namer.drain()
+    drain(plugin)
+    assert any(c["args"][-1] == "fix-login-redirect" for c in fake_rex.calls()
+               if c["args"][:2] == ["window", "rename"])
+    assert fake_rex.state()["session_label"] == "tidal-bay"
+
+
+def test_window_opened_during_session_label_lookup_blocks_session_rename(plugin, fake_rex, monkeypatch):
+    target = plugin.current_target()
+    plugin._titles.note_session_label(target)
+    before = plugin._titles.window_base(target)
+    monkeypatch.setenv("FAKE_REX_OPEN_WINDOW_ON_LS", "1")
+
+    plugin._titles.name_task(target, "fix-login-redirect", True, before)
+
+    assert fake_rex.label() == "fix-login-redirect"
+    assert fake_rex.label("window:b") == "other"
+    assert fake_rex.state()["session_label"] == "tidal-bay"
+
+
+@pytest.mark.parametrize("action", ["title", "new", "manual", "resume", "duplicate"])
+def test_late_label(plugin, fake_rex, monkeypatch, action):
+    jobs = []
+    monkeypatch.setattr(plugin._namer, "submit", jobs.append)
+    monkeypatch.setattr(plugin, "generate_label", lambda message: "late-label")
+    turn = dict(session_id="s1", platform="cli", is_first_turn=True, user_message="修复登录")
+    plugin._pre_llm_call(**turn)
+    drain(plugin)
+    assert fake_rex.label() == "● fix-login"
+    expected = "● fix-login"
+    if action == "manual":
+        fake_rex.edit(lambda st: st["windows"][0].update(label="mine"))
+        expected = "mine"
+    elif action == "duplicate":
+        plugin._pre_llm_call(**turn)
+        expected = "● late-label"
+    else:
+        monkeypatch.setattr(plugin, "_resolve_session", lambda ref: ("s2", "Other chat"))
+        plugin._pre_command(command=action, args_raw="My chat", session_key="s1", platform="cli")
+        if action == "title":
+            expected = "● my-chat"
+        elif action == "new":
+            expected = "fix-login"
+    drain(plugin)
+    job, = jobs
+    job()
+    drain(plugin)
+    assert fake_rex.label() == expected
+    if action != "duplicate":
+        assert fake_rex.state()["session_label"] == "tidal-bay"
+
+
+def test_unresolved_resume_preserves_pending_name(plugin, fake_rex, monkeypatch):
+    jobs = []
+    monkeypatch.setattr(plugin._namer, "submit", jobs.append)
+    monkeypatch.setattr(plugin, "generate_label", lambda message: "late-label")
+    monkeypatch.setattr(plugin, "_resolve_session", lambda ref: ("", ""))
+    plugin.ctx_for_test.settings["session_naming"] = "on"
+    plugin._pre_llm_call(session_id="s1", platform="cli", is_first_turn=True, user_message="修复登录")
+    drain(plugin)
+
+    plugin._pre_command(command="resume", args_raw="missing", session_key="s1", platform="cli")
+    drain(plugin)
+    job, = jobs
+    job()
+    drain(plugin)
+
+    assert fake_rex.label() == "● late-label"
+
+
+@pytest.mark.parametrize("mode,first,parent", [("off", True, ""), ("on", False, ""), ("on", True, "parent")])
+def test_skips_naming(plugin, title_calls, mode, first, parent):
+    plugin.ctx_for_test.settings["session_naming"] = mode
+    plugin._pre_llm_call(session_id="s1", platform="cli", is_first_turn=first,
+                         parent_session_id=parent, user_message="修复登录")
+    drain(plugin)
+    plugin._namer.drain()
+    assert not title_calls
+
+
+@pytest.mark.parametrize("reply", ["NONE", "修复登录", "one-two-three-four-five", "fix-login\nmore", "-x", "a-" + "b" * 50])
+def test_invalid_label(plugin, title_calls, monkeypatch, reply):
+    message = SimpleNamespace(content=reply)
+    monkeypatch.setattr(sys.modules["agent.auxiliary_client"], "call_llm",
+                        lambda **kw: SimpleNamespace(choices=[SimpleNamespace(message=message)]))
+    assert plugin.generate_label("修复登录") == ""
 
 
 # --- the shared Rex session label ---------------------------------------------------------------
@@ -284,7 +415,7 @@ def test_session_naming_window_only_names_window_and_leaves_session_untouched(pl
     plugin.ctx_for_test.settings["session_naming"] = "window_only"
     text = plugin._prompt_section({"platform": "cli"})
     assert text.startswith("REX CONTEXT") and _no_session_naming(text)
-    assert "rex window rename <label>" in text and "Don't rename the Rex session." in text
+    assert "rex window rename" not in text
     assert not [c for c in fake_rex.calls() if c["args"][:2] == ["window", "list"]]
     plugin._pre_llm_call(session_id="s1", platform="cli")
     drain(plugin)
